@@ -1,5 +1,6 @@
 import { createChildLogger } from '../../lib/logger.js'
-import { mergeWatchHistorySyncRow } from '../watchHistorySyncRows.js'
+import { writeWatchHistory, type WatchHistoryCounts, type WatchHistoryJobResult } from '../watchHistoryWrite.js'
+import { mergeWatchHistorySyncRow, type WatchHistorySyncRow } from '../watchHistorySyncRows.js'
 import { loadSeriesWatchHistoryCatalog, type SeriesWatchHistoryCatalog } from '../watchHistoryCatalog.js'
 import { query, queryOne } from '../../lib/db.js'
 import { getMediaServerProvider } from '../../media/index.js'
@@ -21,7 +22,7 @@ export async function syncSeriesWatchHistoryForUser(
   providerUserId: string,
   fullSync: boolean = false,
   sharedCatalog?: SeriesWatchHistoryCatalog
-): Promise<{ synced: number; removed: number }> {
+): Promise<WatchHistoryCounts & { synced: number }> {
   const provider = await getMediaServerProvider()
   const apiKey = await getMediaServerApiKey()
 
@@ -60,18 +61,7 @@ export async function syncSeriesWatchHistoryForUser(
   const existingEpisodeIds = new Set(existingHistory.rows.map((r) => r.episode_id))
 
   // Prepare bulk data - filter to items we have in our database and not excluded
-  const toSyncMap = new Map<
-    string,
-    {
-      episodeId: string
-      playCount: number
-      lastPlayedAt: Date | null
-      isFavorite: boolean
-      played: boolean
-      playbackPositionTicks: number | null
-      runtimeTicks: number | null
-    }
-  >()
+  const toSyncMap = new Map<string, WatchHistorySyncRow>()
 
   let excludedCount = 0
   let fallbackMappedCount = 0
@@ -89,7 +79,6 @@ export async function syncSeriesWatchHistoryForUser(
       }
 
       const row = {
-        episodeId,
         playCount: item.playCount,
         lastPlayedAt: item.lastPlayedDate ? new Date(item.lastPlayedDate) : null,
         isFavorite: item.isFavorite,
@@ -98,14 +87,9 @@ export async function syncSeriesWatchHistoryForUser(
         runtimeTicks: item.runtimeTicks ?? (metadata.runtime_minutes ? metadata.runtime_minutes * 600000000 : null),
       }
       const existing = toSyncMap.get(episodeId)
-      toSyncMap.set(
-        episodeId,
-        existing ? { episodeId, ...mergeWatchHistorySyncRow(existing, row) } : row
-      )
+      toSyncMap.set(episodeId, existing ? mergeWatchHistorySyncRow(existing, row) : row)
     }
   }
-
-  const toSync = [...toSyncMap.values()]
 
   if (excludedCount > 0) {
     logger.debug({ userId, excludedCount }, 'Excluded episode watch history items from excluded libraries')
@@ -114,50 +98,20 @@ export async function syncSeriesWatchHistoryForUser(
     logger.debug({ userId, fallbackMappedCount }, 'Mapped episode watch history via series/season fallback')
   }
 
-  const syncedEpisodeIds = new Set<string>(toSync.map((t) => t.episodeId))
-  let synced = 0
-
-  // Bulk upsert watch history using unnest()
-  if (toSync.length > 0) {
-    const result = await query(
-      `INSERT INTO watch_history (user_id, episode_id, media_type, play_count, last_played_at, is_favorite, played, playback_position_ticks, runtime_ticks)
-       SELECT $1, episode_id, 'episode', play_count, last_played_at, is_favorite, played, playback_position_ticks, runtime_ticks
-       FROM unnest($2::uuid[], $3::int[], $4::timestamptz[], $5::boolean[], $6::boolean[], $7::bigint[], $8::bigint[])
-         AS t(episode_id, play_count, last_played_at, is_favorite, played, playback_position_ticks, runtime_ticks)
-       ON CONFLICT (user_id, episode_id) WHERE episode_id IS NOT NULL DO UPDATE SET
-         play_count = EXCLUDED.play_count,
-         last_played_at = EXCLUDED.last_played_at,
-         is_favorite = EXCLUDED.is_favorite,
-         played = EXCLUDED.played,
-         playback_position_ticks = EXCLUDED.playback_position_ticks,
-         runtime_ticks = EXCLUDED.runtime_ticks,
-         updated_at = NOW()`,
-      [
-        userId,
-        toSync.map((t) => t.episodeId),
-        toSync.map((t) => t.playCount),
-        toSync.map((t) => t.lastPlayedAt),
-        toSync.map((t) => t.isFavorite),
-        toSync.map((t) => t.played),
-        toSync.map((t) => t.playbackPositionTicks),
-        toSync.map((t) => t.runtimeTicks),
-      ]
-    )
-    synced = result.rowCount || toSync.length
-  }
+  const changes = await writeWatchHistory(userId, 'episode', toSyncMap)
 
   // Remove watch history entries no longer present in Emby (played, resume, or favorites)
   // Only do this on full sync (delta sync only adds/updates)
   let removed = 0
   if (fullSync && existingEpisodeIds.size > 0) {
-    const toRemove = [...existingEpisodeIds].filter((id) => !syncedEpisodeIds.has(id)
+    const toRemove = [...existingEpisodeIds].filter((id) => !toSyncMap.has(id)
       && (!sharedCatalog || catalog.entries.has(id)))
     if (toRemove.length > 0) {
       const deleteResult = await query(
         `DELETE FROM watch_history WHERE user_id = $1 AND episode_id = ANY($2::uuid[]) AND media_type = 'episode'`,
         [userId, toRemove]
       )
-      removed = deleteResult.rowCount || toRemove.length
+      removed = deleteResult.rowCount ?? 0
       logger.debug({ userId, removed }, 'Removed stale episode watch history entries')
     }
   }
@@ -165,11 +119,12 @@ export async function syncSeriesWatchHistoryForUser(
   // Update user's last sync timestamp
   await query('UPDATE users SET series_watch_history_synced_at = NOW() WHERE id = $1', [userId])
 
+  const result = { synced: toSyncMap.size, ...changes, removed }
   logger.info(
-    { userId, synced, removed, deltaSync: !fullSync },
+    { userId, ...result, deltaSync: !fullSync },
     'Series watch history sync completed'
   )
-  return { synced, removed }
+  return result
 }
 
 /**
@@ -182,7 +137,7 @@ export async function syncSeriesWatchHistoryForUser(
 export async function syncSeriesWatchHistoryForAllUsers(
   existingJobId?: string,
   fullSync: boolean = false
-): Promise<{ success: number; failed: number; totalItems: number; jobId: string }> {
+): Promise<WatchHistoryJobResult> {
   const jobId = existingJobId || randomUUID()
   createJobProgress(jobId, 'sync-series-watch-history', 3)
 
@@ -243,10 +198,11 @@ export async function syncSeriesWatchHistoryForAllUsers(
     const users = result.rows
     addLog(jobId, 'info', `👥 Syncing series watch history for ${users.length} user(s)`)
 
+    const counts: WatchHistoryCounts = { added: 0, updated: 0, unchanged: 0, removed: 0 }
     if (users.length === 0) {
       addLog(jobId, 'warn', '⚠️ No users found with media server accounts')
-      completeJob(jobId, { success: 0, failed: 0, totalItems: 0 })
-      return { success: 0, failed: 0, totalItems: 0, jobId }
+      completeJob(jobId, { success: 0, failed: 0, totalItems: 0, ...counts })
+      return { success: 0, failed: 0, totalItems: 0, ...counts, jobId }
     }
 
     const syncMode = fullSync ? 'full' : 'delta'
@@ -274,12 +230,16 @@ export async function syncSeriesWatchHistoryForAllUsers(
           catalog
         )
         totalItems += syncResult.synced
+        counts.added += syncResult.added
+        counts.updated += syncResult.updated
+        counts.unchanged += syncResult.unchanged
+        counts.removed += syncResult.removed
         success++
         const removedMsg = syncResult.removed > 0 ? `, ${syncResult.removed} removed` : ''
         addLog(
           jobId,
           'info',
-          `✅ ${user.username}: ${syncResult.synced} watched episodes synced${removedMsg}`
+          `✅ ${user.username}: ${syncResult.synced} watched episodes processed (${syncResult.added} new, ${syncResult.updated} updated, ${syncResult.unchanged} unchanged)${removedMsg}`
         )
       } catch (err) {
         const error = err instanceof Error ? err.message : 'Unknown error'
@@ -290,7 +250,7 @@ export async function syncSeriesWatchHistoryForAllUsers(
     }
 
     updateJobProgress(jobId, users.length, users.length)
-    const finalResult = { success, failed, totalItems, jobId }
+    const finalResult = { success, failed, totalItems, ...counts, jobId }
     completeJob(jobId, finalResult)
 
     return finalResult

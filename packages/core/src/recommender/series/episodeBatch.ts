@@ -1,15 +1,23 @@
 import { createChildLogger } from '../../lib/logger.js'
 import { query } from '../../lib/db.js'
+import { catalogUpdate } from '../shared/catalogUpdate.js'
 import { clampRating } from '../shared/syncHelpers.js'
 import type { PreparedEpisode } from './syncTypes.js'
 
 const logger = createChildLogger('sync-series')
 
+const metadata = [
+  'title', 'overview', 'premiere_date', 'year', 'runtime_minutes', 'community_rating',
+  'directors', 'writers', 'guest_stars', 'path', 'media_sources', 'poster_url',
+]
+const byProviderId = catalogUpdate('episodes', ['series_id', 'season_number', 'episode_number', ...metadata])
+const onConflict = catalogUpdate('episodes', ['provider_item_id', ...metadata], 'EXCLUDED')
+
 export async function processEpisodeBatch(
   episodes: PreparedEpisode[],
   existingProviderIds: Set<string>,
   existingEpisodeKeys: Set<string>
-): Promise<{ added: number; updated: number }> {
+): Promise<{ added: number; updated: number; unchanged: number }> {
   // Separate into updates and inserts
   // An episode is considered "existing" if EITHER:
   // 1. Its provider_item_id is in the database, OR
@@ -36,12 +44,10 @@ export async function processEpisodeBatch(
     insertMap.set(key, pe)
   }
   const deduplicatedInserts = Array.from(insertMap.values())
-  // Count how many were dropped due to deduplication (multiple versions of same episode)
-  const deduplicatedCount = toInsert.length - deduplicatedInserts.length
 
   let added = 0
-  // Start with deduplicated count as "updated" since they're alternate versions of existing episodes
-  let updated = deduplicatedCount
+  let updated = 0
+  let unchanged = 0
 
   // Bulk UPDATE existing episodes
   // Note: Array columns (directors, writers) are passed as JSONB
@@ -50,21 +56,7 @@ export async function processEpisodeBatch(
     try {
       const result = await query(
         `UPDATE episodes SET
-          series_id = data.series_id,
-          season_number = data.season_number,
-          episode_number = data.episode_number,
-          title = data.title,
-          overview = data.overview,
-          premiere_date = data.premiere_date,
-          year = data.year,
-          runtime_minutes = data.runtime_minutes,
-          community_rating = data.community_rating,
-          directors = COALESCE(ARRAY(SELECT jsonb_array_elements_text(data.directors)), '{}'),
-          writers = COALESCE(ARRAY(SELECT jsonb_array_elements_text(data.writers)), '{}'),
-          guest_stars = data.guest_stars,
-          path = data.path,
-          media_sources = data.media_sources,
-          poster_url = data.poster_url,
+          ${byProviderId.set},
           updated_at = NOW()
         FROM (
           SELECT * FROM unnest(
@@ -77,7 +69,8 @@ export async function processEpisodeBatch(
             directors, writers, guest_stars, path, media_sources, poster_url
           )
         ) AS data
-        WHERE episodes.provider_item_id = data.provider_item_id`,
+        WHERE episodes.provider_item_id = data.provider_item_id
+          AND ${byProviderId.changed}`,
         [
           toUpdate.map((pe) => pe.episode.id),
           toUpdate.map((pe) => pe.seriesDbId),
@@ -99,7 +92,11 @@ export async function processEpisodeBatch(
           toUpdate.map((pe) => pe.posterUrl),
         ]
       )
-      updated = result.rowCount || toUpdate.length
+      updated = result.rowCount ?? 0
+      // An alternate version may match only the season/episode key. The
+      // UPDATE targets provider IDs, so only count those known to exist.
+      const targets = new Set(toUpdate.map(({ episode }) => episode.id).filter((id) => existingProviderIds.has(id)))
+      unchanged += Math.max(0, targets.size - updated)
     } catch (err) {
       logger.error({ err, count: toUpdate.length }, 'Failed to bulk update episodes')
     }
@@ -133,20 +130,9 @@ export async function processEpisodeBatch(
           directors, writers, guest_stars, path, media_sources, poster_url
         )
         ON CONFLICT (series_id, season_number, episode_number) DO UPDATE SET
-          provider_item_id = EXCLUDED.provider_item_id,
-          title = EXCLUDED.title,
-          overview = EXCLUDED.overview,
-          premiere_date = EXCLUDED.premiere_date,
-          year = EXCLUDED.year,
-          runtime_minutes = EXCLUDED.runtime_minutes,
-          community_rating = EXCLUDED.community_rating,
-          directors = EXCLUDED.directors,
-          writers = EXCLUDED.writers,
-          guest_stars = EXCLUDED.guest_stars,
-          path = EXCLUDED.path,
-          media_sources = EXCLUDED.media_sources,
-          poster_url = EXCLUDED.poster_url,
+          ${onConflict.set},
           updated_at = NOW()
+        WHERE ${onConflict.changed}
         RETURNING xmax`,
         [
           deduplicatedInserts.map((pe) => pe.episode.id),
@@ -174,7 +160,8 @@ export async function processEpisodeBatch(
       const trueInserts = result.rows.filter(r => Number(r.xmax) === 0).length
       const upsertUpdates = result.rows.length - trueInserts
       added = trueInserts
-      updated += upsertUpdates  // Add upsert updates to the update count
+      updated += upsertUpdates
+      unchanged += deduplicatedInserts.length - result.rows.length
       // Track all original provider IDs and episode keys as processed
       for (const pe of toInsert) {
         existingProviderIds.add(pe.episode.id)
@@ -185,5 +172,5 @@ export async function processEpisodeBatch(
     }
   }
 
-  return { added, updated }
+  return { added, updated, unchanged }
 }

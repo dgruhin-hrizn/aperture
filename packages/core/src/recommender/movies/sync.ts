@@ -1,5 +1,6 @@
 import { createChildLogger } from '../../lib/logger.js'
-import { mergeWatchHistorySyncRow } from '../watchHistorySyncRows.js'
+import { writeWatchHistory, type WatchHistoryCounts, type WatchHistoryJobResult } from '../watchHistoryWrite.js'
+import { mergeWatchHistorySyncRow, type WatchHistorySyncRow } from '../watchHistorySyncRows.js'
 import { loadMovieWatchHistoryCatalog, type MovieWatchHistoryCatalog } from '../watchHistoryCatalog.js'
 import { query, queryOne } from '../../lib/db.js'
 import { getEnabledLibraryIds } from '../../lib/libraryConfig.js'
@@ -16,9 +17,21 @@ import {
 import { randomUUID } from 'crypto'
 import type { Movie, PaginatedResult } from '../../media/types.js'
 import type { MediaServerProvider } from '../../media/MediaServerProvider.js'
+import { catalogUpdate } from '../shared/catalogUpdate.js'
 import { clampRating } from '../shared/syncHelpers.js'
 
 const logger = createChildLogger('sync')
+
+const metadata = [
+  'original_title', 'genres', 'overview', 'community_rating', 'critic_rating',
+  'runtime_minutes', 'path', 'media_sources', 'poster_url', 'backdrop_url',
+  'provider_library_id', 'tagline', 'content_rating', 'premiere_date', 'studios',
+  'directors', 'writers', 'actors', 'imdb_id', 'tmdb_id', 'tags', 'sort_title',
+  'production_countries', 'awards', 'video_resolution', 'video_codec', 'audio_codec',
+  'container',
+]
+const byProviderId = catalogUpdate('movies', ['title', 'year', ...metadata])
+const byTitleYear = catalogUpdate('movies', ['provider_item_id', ...metadata])
 
 
 // ============================================================================
@@ -39,6 +52,7 @@ const DB_BATCH_SIZE = 100
 export interface SyncMoviesResult {
   added: number
   updated: number
+  unchanged: number
   removed: number
   total: number
   jobId: string
@@ -180,7 +194,7 @@ async function processMovieBatch(
   existingProviderIds: Set<string>,
   existingTitleYears: Map<string, string>,
   _jobId: string
-): Promise<{ added: number; updated: number }> {
+): Promise<{ added: number; updated: number; unchanged: number }> {
   // Separate into updates and inserts
   const toUpdate: PreparedMovie[] = []
   const toInsert: PreparedMovie[] = []
@@ -205,6 +219,7 @@ async function processMovieBatch(
   }
 
   let added = 0
+  let unchanged = 0
   let updated = 0
 
   // Bulk UPDATE existing movies using unnest
@@ -214,36 +229,7 @@ async function processMovieBatch(
     try {
       const result = await query(
         `UPDATE movies SET
-          title = data.title,
-          original_title = data.original_title,
-          year = data.year,
-          genres = COALESCE(ARRAY(SELECT jsonb_array_elements_text(data.genres)), '{}'),
-          overview = data.overview,
-          community_rating = data.community_rating,
-          critic_rating = data.critic_rating,
-          runtime_minutes = data.runtime_minutes,
-          path = data.path,
-          media_sources = data.media_sources,
-          poster_url = data.poster_url,
-          backdrop_url = data.backdrop_url,
-          provider_library_id = data.provider_library_id,
-          tagline = data.tagline,
-          content_rating = data.content_rating,
-          premiere_date = data.premiere_date,
-          studios = data.studios,
-          directors = COALESCE(ARRAY(SELECT jsonb_array_elements_text(data.directors)), '{}'),
-          writers = COALESCE(ARRAY(SELECT jsonb_array_elements_text(data.writers)), '{}'),
-          actors = data.actors,
-          imdb_id = data.imdb_id,
-          tmdb_id = data.tmdb_id,
-          tags = COALESCE(ARRAY(SELECT jsonb_array_elements_text(data.tags)), '{}'),
-          sort_title = data.sort_title,
-          production_countries = COALESCE(ARRAY(SELECT jsonb_array_elements_text(data.production_countries)), '{}'),
-          awards = data.awards,
-          video_resolution = data.video_resolution,
-          video_codec = data.video_codec,
-          audio_codec = data.audio_codec,
-          container = data.container,
+          ${byProviderId.set},
           updated_at = NOW()
         FROM (
           SELECT * FROM unnest(
@@ -262,7 +248,8 @@ async function processMovieBatch(
             video_codec, audio_codec, container
           )
         ) AS data
-        WHERE movies.provider_item_id = data.provider_item_id`,
+        WHERE movies.provider_item_id = data.provider_item_id
+          AND ${byProviderId.changed}`,
         [
           toUpdate.map((pm) => pm.movie.id),
           toUpdate.map((pm) => pm.movie.name),
@@ -299,7 +286,8 @@ async function processMovieBatch(
           toUpdate.map((pm) => pm.movie.container || null),
         ]
       )
-      updated = result.rowCount || toUpdate.length
+      updated = result.rowCount ?? 0
+      unchanged += new Set(toUpdate.map((item) => item.movie.id)).size - updated
       for (const pm of toUpdate) {
         existingProviderIds.add(pm.movie.id)
       }
@@ -314,35 +302,7 @@ async function processMovieBatch(
     try {
       const result = await query(
         `UPDATE movies SET
-          provider_item_id = data.provider_item_id,
-          original_title = data.original_title,
-          genres = COALESCE(ARRAY(SELECT jsonb_array_elements_text(data.genres)), '{}'),
-          overview = data.overview,
-          community_rating = data.community_rating,
-          critic_rating = data.critic_rating,
-          runtime_minutes = data.runtime_minutes,
-          path = data.path,
-          media_sources = data.media_sources,
-          poster_url = data.poster_url,
-          backdrop_url = data.backdrop_url,
-          provider_library_id = data.provider_library_id,
-          tagline = data.tagline,
-          content_rating = data.content_rating,
-          premiere_date = data.premiere_date,
-          studios = data.studios,
-          directors = COALESCE(ARRAY(SELECT jsonb_array_elements_text(data.directors)), '{}'),
-          writers = COALESCE(ARRAY(SELECT jsonb_array_elements_text(data.writers)), '{}'),
-          actors = data.actors,
-          imdb_id = data.imdb_id,
-          tmdb_id = data.tmdb_id,
-          tags = COALESCE(ARRAY(SELECT jsonb_array_elements_text(data.tags)), '{}'),
-          sort_title = data.sort_title,
-          production_countries = COALESCE(ARRAY(SELECT jsonb_array_elements_text(data.production_countries)), '{}'),
-          awards = data.awards,
-          video_resolution = data.video_resolution,
-          video_codec = data.video_codec,
-          audio_codec = data.audio_codec,
-          container = data.container,
+          ${byTitleYear.set},
           updated_at = NOW()
         FROM (
           SELECT * FROM unnest(
@@ -361,7 +321,8 @@ async function processMovieBatch(
             video_codec, audio_codec, container
           )
         ) AS data
-        WHERE LOWER(movies.title) = data.title_lower AND movies.year = data.year`,
+        WHERE LOWER(movies.title) = data.title_lower AND movies.year = data.year
+          AND ${byTitleYear.changed}`,
         [
           toUpdateByTitleYear.map((pm) => pm.movie.id),
           toUpdateByTitleYear.map((pm) => pm.movie.name?.toLowerCase()),
@@ -398,7 +359,7 @@ async function processMovieBatch(
           toUpdateByTitleYear.map((pm) => pm.movie.container || null),
         ]
       )
-      updated += result.rowCount || 0
+      updated += result.rowCount ?? 0
       // Also update provider IDs set so we don't process these again
       for (const pm of toUpdateByTitleYear) {
         existingProviderIds.add(pm.movie.id)
@@ -493,7 +454,7 @@ async function processMovieBatch(
           toInsert.map((pm) => pm.movie.container || null),
         ]
       )
-      added = result.rowCount || toInsert.length
+      added = result.rowCount ?? 0
       for (const pm of toInsert) {
         existingProviderIds.add(pm.movie.id)
       }
@@ -502,7 +463,7 @@ async function processMovieBatch(
     }
   }
 
-  return { added, updated }
+  return { added, updated, unchanged }
 }
 
 /**
@@ -544,8 +505,8 @@ export async function syncMovies(existingJobId?: string): Promise<SyncMoviesResu
     if (enabledLibraryIds !== null && enabledLibraryIds.length === 0) {
       addLog(jobId, 'warn', '⚠️ No libraries enabled for sync!')
       addLog(jobId, 'info', '💡 Enable libraries in Settings → Library Configuration')
-      completeJob(jobId, { added: 0, updated: 0, removed: 0, total: 0 })
-      return { added: 0, updated: 0, removed: 0, total: 0, jobId }
+      completeJob(jobId, { added: 0, updated: 0, unchanged: 0, removed: 0, total: 0 })
+      return { added: 0, updated: 0, unchanged: 0, removed: 0, total: 0, jobId }
     }
 
     // Determine which libraries to sync
@@ -590,8 +551,8 @@ export async function syncMovies(existingJobId?: string): Promise<SyncMoviesResu
     if (totalMovies === 0) {
       addLog(jobId, 'warn', '⚠️ No movies found in media server library!')
       addLog(jobId, 'info', '💡 Check that your MEDIA_SERVER_API_KEY has access to movie libraries')
-      completeJob(jobId, { added: 0, updated: 0, removed: 0, total: 0 })
-      return { added: 0, updated: 0, removed: 0, total: 0, jobId }
+      completeJob(jobId, { added: 0, updated: 0, unchanged: 0, removed: 0, total: 0 })
+      return { added: 0, updated: 0, unchanged: 0, removed: 0, total: 0, jobId }
     }
     updateJobProgress(jobId, 0, totalMovies)
 
@@ -615,6 +576,7 @@ export async function syncMovies(existingJobId?: string): Promise<SyncMoviesResu
 
     let added = 0
     let updated = 0
+    let unchanged = 0
     let processed = 0
     const startTime = Date.now()
     const librarySyncResults: LibraryMovieSyncResult[] = []
@@ -661,13 +623,14 @@ export async function syncMovies(existingJobId?: string): Promise<SyncMoviesResu
         const result = await processMovieBatch(batch, existingProviderIds, existingTitleYears, jobId)
         added += result.added
         updated += result.updated
+        unchanged += result.unchanged
         processed += batch.length
 
         updateJobProgress(
           jobId,
           processed,
           totalMovies,
-          `${processed}/${totalMovies} (${added} new, ${updated} updated)`
+          `${processed}/${totalMovies} (${added} new, ${updated} updated, ${unchanged} unchanged)`
         )
 
         // Log progress every few batches
@@ -677,7 +640,7 @@ export async function syncMovies(existingJobId?: string): Promise<SyncMoviesResu
           addLog(
             jobId,
             'info',
-            `📊 Progress: ${processed}/${totalMovies} movies (${rate}/sec, ${added} new, ${updated} updated)`
+            `📊 Progress: ${processed}/${totalMovies} movies (${rate}/sec, ${added} new, ${updated} updated, ${unchanged} unchanged)`
           )
         }
       }
@@ -686,13 +649,13 @@ export async function syncMovies(existingJobId?: string): Promise<SyncMoviesResu
     const removed = await reconcileRemovedMovies(jobId, librarySyncResults)
 
     const totalDuration = ((Date.now() - startTime) / 1000).toFixed(1)
-    const finalResult = { added, updated, removed, total: processed, jobId }
+    const finalResult = { added, updated, unchanged, removed, total: processed, jobId }
     completeJob(jobId, finalResult)
 
     addLog(
       jobId,
       'info',
-      `🎉 Sync complete in ${totalDuration}s: ${added} new movies, ${updated} updated, ${removed} removed, ${processed} total`
+      `🎉 Sync complete in ${totalDuration}s: ${added} new movies, ${updated} updated, ${unchanged} unchanged, ${removed} removed, ${processed} total`
     )
 
     return finalResult
@@ -712,7 +675,7 @@ export async function syncWatchHistoryForUser(
   providerUserId: string,
   fullSync: boolean = false,
   sharedCatalog?: MovieWatchHistoryCatalog
-): Promise<{ synced: number; removed: number }> {
+): Promise<WatchHistoryCounts & { synced: number }> {
   const provider = await getMediaServerProvider()
   const apiKey = await getMediaServerApiKey()
 
@@ -748,18 +711,7 @@ export async function syncWatchHistoryForUser(
   const existingMovieIds = new Set(existingHistory.rows.map((r) => r.movie_id))
 
   // Prepare bulk data - filter to items we have in our database and not excluded
-  const toSyncMap = new Map<
-    string,
-    {
-      movieId: string
-      playCount: number
-      lastPlayedAt: Date | null
-      isFavorite: boolean
-      played: boolean
-      playbackPositionTicks: number | null
-      runtimeTicks: number | null
-    }
-  >()
+  const toSyncMap = new Map<string, WatchHistorySyncRow>()
 
   let excludedCount = 0
   let fallbackMappedCount = 0
@@ -778,7 +730,6 @@ export async function syncWatchHistoryForUser(
       }
 
       const row = {
-        movieId,
         playCount: item.playCount,
         lastPlayedAt: item.lastPlayedDate ? new Date(item.lastPlayedDate) : null,
         isFavorite: item.isFavorite,
@@ -787,15 +738,10 @@ export async function syncWatchHistoryForUser(
         runtimeTicks: item.runtimeTicks ?? (metadata.runtime_minutes ? metadata.runtime_minutes * 600000000 : null),
       }
       const existing = toSyncMap.get(movieId)
-      toSyncMap.set(
-        movieId,
-        existing ? { movieId, ...mergeWatchHistorySyncRow(existing, row) } : row
-      )
+      toSyncMap.set(movieId, existing ? mergeWatchHistorySyncRow(existing, row) : row)
     }
   }
 
-  const toSync = [...toSyncMap.values()]
-  
   if (excludedCount > 0) {
     logger.debug({ userId, excludedCount }, 'Excluded watch history items from excluded libraries')
   }
@@ -803,50 +749,20 @@ export async function syncWatchHistoryForUser(
     logger.debug({ userId, fallbackMappedCount }, 'Mapped watch history via TMDb/IMDb fallback')
   }
 
-  const syncedMovieIds = new Set<string>(toSync.map((t) => t.movieId))
-  let synced = 0
-
-  // Bulk upsert watch history using unnest()
-  if (toSync.length > 0) {
-    const result = await query(
-      `INSERT INTO watch_history (user_id, movie_id, play_count, last_played_at, is_favorite, media_type, played, playback_position_ticks, runtime_ticks)
-       SELECT $1, movie_id, play_count, last_played_at, is_favorite, 'movie', played, playback_position_ticks, runtime_ticks
-       FROM unnest($2::uuid[], $3::int[], $4::timestamptz[], $5::boolean[], $6::boolean[], $7::bigint[], $8::bigint[])
-         AS t(movie_id, play_count, last_played_at, is_favorite, played, playback_position_ticks, runtime_ticks)
-       ON CONFLICT (user_id, movie_id) WHERE movie_id IS NOT NULL DO UPDATE SET
-         play_count = EXCLUDED.play_count,
-         last_played_at = EXCLUDED.last_played_at,
-         is_favorite = EXCLUDED.is_favorite,
-         played = EXCLUDED.played,
-         playback_position_ticks = EXCLUDED.playback_position_ticks,
-         runtime_ticks = EXCLUDED.runtime_ticks,
-         updated_at = NOW()`,
-      [
-        userId,
-        toSync.map((t) => t.movieId),
-        toSync.map((t) => t.playCount),
-        toSync.map((t) => t.lastPlayedAt),
-        toSync.map((t) => t.isFavorite),
-        toSync.map((t) => t.played),
-        toSync.map((t) => t.playbackPositionTicks),
-        toSync.map((t) => t.runtimeTicks),
-      ]
-    )
-    synced = result.rowCount || toSync.length
-  }
+  const changes = await writeWatchHistory(userId, 'movie', toSyncMap)
 
   // Remove watch history entries no longer present in Emby (played, resume, or favorites)
   // Only do this on full sync (delta sync only adds/updates)
   let removed = 0
   if (fullSync && existingMovieIds.size > 0) {
-    const toRemove = [...existingMovieIds].filter((id) => !syncedMovieIds.has(id)
+    const toRemove = [...existingMovieIds].filter((id) => !toSyncMap.has(id)
       && (!sharedCatalog || catalog.entries.has(id)))
     if (toRemove.length > 0) {
       const deleteResult = await query(
         `DELETE FROM watch_history WHERE user_id = $1 AND movie_id = ANY($2::uuid[])`,
         [userId, toRemove]
       )
-      removed = deleteResult.rowCount || toRemove.length
+      removed = deleteResult.rowCount ?? 0
       logger.debug({ userId, removed }, 'Removed stale watch history entries')
     }
   }
@@ -854,16 +770,12 @@ export async function syncWatchHistoryForUser(
   // Update user's last sync timestamp
   await query('UPDATE users SET watch_history_synced_at = NOW() WHERE id = $1', [userId])
 
-  logger.info({ userId, synced, removed, deltaSync: !fullSync }, 'Watch history sync completed')
-  return { synced, removed }
+  const result = { synced: toSyncMap.size, ...changes, removed }
+  logger.info({ userId, ...result, deltaSync: !fullSync }, 'Watch history sync completed')
+  return result
 }
 
-export interface SyncWatchHistoryResult {
-  success: number
-  failed: number
-  totalItems: number
-  jobId: string
-}
+export type SyncWatchHistoryResult = WatchHistoryJobResult
 
 /**
  * Sync watch history for all users (not just Aperture-enabled)
@@ -936,10 +848,11 @@ export async function syncWatchHistoryForAllUsers(
     const users = result.rows
     addLog(jobId, 'info', `👥 Syncing watch history for ${users.length} user(s)`)
 
+    const counts: WatchHistoryCounts = { added: 0, updated: 0, unchanged: 0, removed: 0 }
     if (users.length === 0) {
       addLog(jobId, 'warn', '⚠️ No users found with media server accounts')
-      completeJob(jobId, { success: 0, failed: 0, totalItems: 0 })
-      return { success: 0, failed: 0, totalItems: 0, jobId }
+      completeJob(jobId, { success: 0, failed: 0, totalItems: 0, ...counts })
+      return { success: 0, failed: 0, totalItems: 0, ...counts, jobId }
     }
 
     const syncMode = fullSync ? 'full' : 'delta'
@@ -962,12 +875,16 @@ export async function syncWatchHistoryForAllUsers(
         addLog(jobId, 'info', `🔄 Syncing watch history for ${user.username}...`)
         const syncResult = await syncWatchHistoryForUser(user.id, user.provider_user_id, fullSync, catalog)
         totalItems += syncResult.synced
+        counts.added += syncResult.added
+        counts.updated += syncResult.updated
+        counts.unchanged += syncResult.unchanged
+        counts.removed += syncResult.removed
         success++
         const removedMsg = syncResult.removed > 0 ? `, ${syncResult.removed} removed` : ''
         addLog(
           jobId,
           'info',
-          `✅ ${user.username}: ${syncResult.synced} watched items synced${removedMsg}`
+          `✅ ${user.username}: ${syncResult.synced} watched items processed (${syncResult.added} new, ${syncResult.updated} updated, ${syncResult.unchanged} unchanged)${removedMsg}`
         )
       } catch (err) {
         const error = err instanceof Error ? err.message : 'Unknown error'
@@ -978,7 +895,7 @@ export async function syncWatchHistoryForAllUsers(
     }
 
     updateJobProgress(jobId, users.length, users.length)
-    const finalResult = { success, failed, totalItems, jobId }
+    const finalResult = { success, failed, totalItems, ...counts, jobId }
     completeJob(jobId, finalResult)
 
     return finalResult

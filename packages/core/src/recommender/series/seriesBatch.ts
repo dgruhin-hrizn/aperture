@@ -1,16 +1,27 @@
 import { createChildLogger } from '../../lib/logger.js'
 import { query } from '../../lib/db.js'
+import { catalogUpdate } from '../shared/catalogUpdate.js'
 import { clampRating } from '../shared/syncHelpers.js'
 import type { PreparedSeries } from './syncTypes.js'
 
 const logger = createChildLogger('sync-series')
+
+const metadata = [
+  'original_title', 'sort_title', 'end_year', 'genres', 'overview', 'tagline',
+  'community_rating', 'critic_rating', 'content_rating', 'status', 'total_seasons',
+  'total_episodes', 'air_days', 'network', 'studios', 'directors', 'writers', 'actors',
+  'imdb_id', 'tmdb_id', 'tvdb_id', 'tags', 'production_countries', 'awards', 'poster_url',
+  'backdrop_url', 'provider_library_id',
+]
+const byProviderId = catalogUpdate('series', ['title', 'year', ...metadata])
+const byTitleYear = catalogUpdate('series', ['provider_item_id', ...metadata])
 
 export async function processSeriesBatch(
   seriesList: PreparedSeries[],
   existingProviderIds: Set<string>,
   existingTitleYears: Map<string, string>,
   _jobId: string
-): Promise<{ added: number; updated: number }> {
+): Promise<{ added: number; updated: number; unchanged: number }> {
   // Separate into updates and inserts
   const toUpdate: PreparedSeries[] = []
   const toInsert: PreparedSeries[] = []
@@ -35,6 +46,7 @@ export async function processSeriesBatch(
   }
 
   let added = 0
+  let unchanged = 0
   let updated = 0
 
   // Bulk UPDATE existing series
@@ -44,35 +56,7 @@ export async function processSeriesBatch(
     try {
       const result = await query(
         `UPDATE series SET
-          title = data.title,
-          original_title = data.original_title,
-          sort_title = data.sort_title,
-          year = data.year,
-          end_year = data.end_year,
-          genres = COALESCE(ARRAY(SELECT jsonb_array_elements_text(data.genres)), '{}'),
-          overview = data.overview,
-          tagline = data.tagline,
-          community_rating = data.community_rating,
-          critic_rating = data.critic_rating,
-          content_rating = data.content_rating,
-          status = data.status,
-          total_seasons = data.total_seasons,
-          total_episodes = data.total_episodes,
-          air_days = COALESCE(ARRAY(SELECT jsonb_array_elements_text(data.air_days)), '{}'),
-          network = data.network,
-          studios = data.studios,
-          directors = COALESCE(ARRAY(SELECT jsonb_array_elements_text(data.directors)), '{}'),
-          writers = COALESCE(ARRAY(SELECT jsonb_array_elements_text(data.writers)), '{}'),
-          actors = data.actors,
-          imdb_id = data.imdb_id,
-          tmdb_id = data.tmdb_id,
-          tvdb_id = data.tvdb_id,
-          tags = COALESCE(ARRAY(SELECT jsonb_array_elements_text(data.tags)), '{}'),
-          production_countries = COALESCE(ARRAY(SELECT jsonb_array_elements_text(data.production_countries)), '{}'),
-          awards = data.awards,
-          poster_url = data.poster_url,
-          backdrop_url = data.backdrop_url,
-          provider_library_id = data.provider_library_id,
+          ${byProviderId.set},
           updated_at = NOW()
         FROM (
           SELECT * FROM unnest(
@@ -90,7 +74,8 @@ export async function processSeriesBatch(
             production_countries, awards, poster_url, backdrop_url, provider_library_id
           )
         ) AS data
-        WHERE series.provider_item_id = data.provider_item_id`,
+        WHERE series.provider_item_id = data.provider_item_id
+          AND ${byProviderId.changed}`,
         [
           toUpdate.map((ps) => ps.series.id),
           toUpdate.map((ps) => ps.series.name),
@@ -124,7 +109,8 @@ export async function processSeriesBatch(
           toUpdate.map((ps) => ps.libraryId),
         ]
       )
-      updated = result.rowCount || toUpdate.length
+      updated = result.rowCount ?? 0
+      unchanged += new Set(toUpdate.map((item) => item.series.id)).size - updated
     } catch (err) {
       logger.error({ err, count: toUpdate.length }, 'Failed to bulk update series')
     }
@@ -136,34 +122,7 @@ export async function processSeriesBatch(
     try {
       const result = await query(
         `UPDATE series SET
-          provider_item_id = data.provider_item_id,
-          original_title = data.original_title,
-          sort_title = data.sort_title,
-          end_year = data.end_year,
-          genres = COALESCE(ARRAY(SELECT jsonb_array_elements_text(data.genres)), '{}'),
-          overview = data.overview,
-          tagline = data.tagline,
-          community_rating = data.community_rating,
-          critic_rating = data.critic_rating,
-          content_rating = data.content_rating,
-          status = data.status,
-          total_seasons = data.total_seasons,
-          total_episodes = data.total_episodes,
-          air_days = COALESCE(ARRAY(SELECT jsonb_array_elements_text(data.air_days)), '{}'),
-          network = data.network,
-          studios = data.studios,
-          directors = COALESCE(ARRAY(SELECT jsonb_array_elements_text(data.directors)), '{}'),
-          writers = COALESCE(ARRAY(SELECT jsonb_array_elements_text(data.writers)), '{}'),
-          actors = data.actors,
-          imdb_id = data.imdb_id,
-          tmdb_id = data.tmdb_id,
-          tvdb_id = data.tvdb_id,
-          tags = COALESCE(ARRAY(SELECT jsonb_array_elements_text(data.tags)), '{}'),
-          production_countries = COALESCE(ARRAY(SELECT jsonb_array_elements_text(data.production_countries)), '{}'),
-          awards = data.awards,
-          poster_url = data.poster_url,
-          backdrop_url = data.backdrop_url,
-          provider_library_id = data.provider_library_id,
+          ${byTitleYear.set},
           updated_at = NOW()
         FROM (
           SELECT * FROM unnest(
@@ -181,7 +140,8 @@ export async function processSeriesBatch(
             production_countries, awards, poster_url, backdrop_url, provider_library_id
           )
         ) AS data
-        WHERE LOWER(series.title) = data.title_lower AND series.year = data.year`,
+        WHERE LOWER(series.title) = data.title_lower AND series.year = data.year
+          AND ${byTitleYear.changed}`,
         [
           toUpdateByTitleYear.map((ps) => ps.series.id),
           toUpdateByTitleYear.map((ps) => ps.series.name?.toLowerCase()),
@@ -215,7 +175,7 @@ export async function processSeriesBatch(
           toUpdateByTitleYear.map((ps) => ps.libraryId),
         ]
       )
-      updated += result.rowCount || 0
+      updated += result.rowCount ?? 0
       // Also update provider IDs set so we don't process these again
       for (const ps of toUpdateByTitleYear) {
         existingProviderIds.add(ps.series.id)
@@ -305,7 +265,7 @@ export async function processSeriesBatch(
           toInsert.map((ps) => ps.libraryId),
         ]
       )
-      added = result.rowCount || toInsert.length
+      added = result.rowCount ?? 0
       for (const ps of toInsert) {
         existingProviderIds.add(ps.series.id)
       }
@@ -314,5 +274,5 @@ export async function processSeriesBatch(
     }
   }
 
-  return { added, updated }
+  return { added, updated, unchanged }
 }

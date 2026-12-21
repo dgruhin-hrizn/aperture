@@ -118,6 +118,8 @@ async function executeJob(name: string, jobId: string): Promise<void> {
             jobId,
             added: result.added,
             updated: result.updated,
+            unchanged: result.unchanged,
+            removed: result.removed,
             total: result.total,
           },
           `✅ Movie sync complete`
@@ -146,6 +148,10 @@ async function executeJob(name: string, jobId: string): Promise<void> {
             success: result.success,
             failed: result.failed,
             totalItems: result.totalItems,
+            added: result.added,
+            updated: result.updated,
+            unchanged: result.unchanged,
+            removed: result.removed,
           },
           `✅ Movie watch history sync complete`
         )
@@ -200,8 +206,12 @@ async function executeJob(name: string, jobId: string): Promise<void> {
             jobId,
             seriesAdded: result.seriesAdded,
             seriesUpdated: result.seriesUpdated,
+            seriesUnchanged: result.seriesUnchanged,
+            totalSeries: result.totalSeries,
             episodesAdded: result.episodesAdded,
             episodesUpdated: result.episodesUpdated,
+            episodesUnchanged: result.episodesUnchanged,
+            totalEpisodes: result.totalEpisodes,
           },
           `✅ Series sync complete`
         )
@@ -230,6 +240,10 @@ async function executeJob(name: string, jobId: string): Promise<void> {
             success: result.success,
             failed: result.failed,
             totalItems: result.totalItems,
+            added: result.added,
+            updated: result.updated,
+            unchanged: result.unchanged,
+            removed: result.removed,
           },
           `✅ Series watch history sync complete`
         )
