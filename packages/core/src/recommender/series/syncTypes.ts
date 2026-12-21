@@ -3,8 +3,10 @@ import type { Series, Episode } from '../../media/types.js'
 export interface SyncSeriesResult {
   seriesAdded: number
   seriesUpdated: number
+  seriesUnchanged: number
   episodesAdded: number
   episodesUpdated: number
+  episodesUnchanged: number
   seriesRemoved: number
   episodesRemoved: number
   totalSeries: number

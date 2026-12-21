@@ -66,12 +66,14 @@ test('sync jobs share catalog identities while isolating user state and refreshi
       const field = media === 'movie' ? 'movie_id' : 'episode_id'
       rows = ['a', 'b', ...(params[0] === 'user-a' ? ['imported-during-job'] : [])].map((id) => ({ [field]: id }))
     } else if (sql.includes('INSERT INTO watch_history')) {
-      writes.set(params[0] as string, params)
-      return { rows: [], rowCount: (params[1] as string[]).length }
+      const user = params[0] as string
+      const added = writes.has(user) ? 0 : (params[1] as string[]).length
+      writes.set(user, params)
+      return { rows: [{ added, updated: 0 }], rowCount: 1 }
     } else if (sql.includes('DELETE FROM watch_history')) {
       removals.set(params[0] as string, params[1] as string[])
       return { rows: [], rowCount: (params[1] as string[]).length }
-    } else if (sql.includes('UPDATE users SET') || sql.includes('INSERT INTO job_runs')) {
+    } else if (sql.includes('UPDATE users SET') || sql.includes('INSERT INTO job_runs') || sql.includes('UPDATE job_config')) {
       rows = []
     } else {
       throw new Error(`Unexpected query ${sql}`)
@@ -81,6 +83,7 @@ test('sync jobs share catalog identities while isolating user state and refreshi
   try {
     for (const kind of ['movie', 'series'] as const) {
       media = kind
+      writes.clear()
       imported = false
       fullCatalogLoads = 0
       targetedLoads = 0
@@ -89,6 +92,9 @@ test('sync jobs share catalog identities while isolating user state and refreshi
       const result = await allUsers(undefined, true)
       assert.equal(result.success, 2)
       assert.equal(result.failed, 0)
+      assert.equal(result.totalItems, 3)
+      assert.equal(result.added, 3)
+      assert.equal(result.removed, 2)
       assert.equal(fullCatalogLoads, 1)
       assert.equal(targetedLoads, 1)
       assert.deepEqual(writes.get('user-a')?.[1], ['b'])
@@ -100,9 +106,16 @@ test('sync jobs share catalog identities while isolating user state and refreshi
       assert.deepEqual(removals.get('user-a'), ['a'])
       assert.deepEqual(removals.get('user-b'), ['b'])
 
-      await allUsers(undefined, false)
+      removals.clear()
+      const delta = await allUsers(undefined, false)
+      assert.equal(delta.totalItems, 3)
+      assert.equal(delta.updated, 0)
+      assert.equal(delta.unchanged, 3)
+      assert.equal(removals.size, 0)
       assert.equal(fullCatalogLoads, 2, 'Each new job should load a fresh catalog')
-      await oneUser('user-a', 'provider-a', false)
+      const repeat = await oneUser('user-a', 'provider-a', true)
+      assert.deepEqual(repeat, { synced: 1, added: 0, updated: 0, unchanged: 1, removed: 2 })
+      assert.deepEqual(removals.get('user-a'), ['a', 'imported-during-job'])
       assert.equal(fullCatalogLoads, 3, 'Individual syncs should load their own catalog')
     }
   } finally {
